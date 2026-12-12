@@ -32,7 +32,7 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "scripts"))
 
-from app import engine, pprofio  # noqa: E402
+from app import engine, pprofio, pprofwrite  # noqa: E402
 from app.server import build_server  # noqa: E402
 import make_fixtures as mf  # noqa: E402
 
@@ -97,7 +97,7 @@ import urllib.parse  # noqa: E402
 # ---------------------------------------------------------------- main tests
 
 def ensure_fixtures() -> dict:
-    if not (FX / "manifest.json").is_file():
+    if not (FX / "manifest.json").is_file() or not (FX / "deep-stack.pb.gz").is_file():
         print("== generating fixtures ==")
         mf.main([])
     return json.loads((FX / "manifest.json").read_text("utf-8"))
@@ -453,6 +453,102 @@ def test_slow_download_concurrency(cli: Client, server_port: int) -> None:
         check(False, "slow-download export valid", repr(exc))
 
 
+def test_deep_stack_scenario() -> None:
+    print("== 8. deep-recursion stack export (10000 combos x 502 frames) ==")
+    deep = FX / "deep-stack.pb.gz"
+    if not deep.is_file():
+        mf.main([])
+    manifest = json.loads((FX / "manifest.json").read_text("utf-8"))
+    meta = next((m for m in manifest if m.get("name") == "deep-stack.pb.gz"), {})
+    ds = meta.get("deep_scenario", {})
+    check(ds.get("combos") == 10000 and ds.get("recursion_depth") == 500
+          and ds.get("frame_len") == 502,
+          "deep fixture metadata (10000 combos, 500 descend layers)", str(ds)[:220])
+
+    metric = {"type": "samples", "unit": "count"}
+    s = engine.STORE.create()
+    pkg = engine.import_package(s, deep.name, str(deep), deep.stat().st_size)
+    snap = engine.assign_package(s, pkg.pid, "target", metric)
+    rows = {r["name"]: r for r in snap.rows}
+    for name, (flat, cum) in {"match": (10000, 10000),
+                              "dispatch": (0, 10000),
+                              "descend": (0, 10000)}.items():
+        r = rows.get(name)
+        check(r is not None and (r["flat_target"], r["cum_target"]) == (flat, cum),
+              f"deep diff {name} flat/cum = {(flat, cum)}",
+              str(None if r is None else (r["flat_target"], r["cum_target"])))
+    check(snap.stats["export_stacks"] == 10000, "10000 nonzero net stacks snapshotted",
+          str(snap.stats["export_stacks"]))
+
+    # Compact snapshot keys must still decode to the exact 502-frame shape.
+    bad_shape = 0
+    for es in snap.export_stacks:
+        ids = list(pprofio.decode_varints(es.key))
+        if es.value != 1 or len(ids) != 502:
+            bad_shape += 1
+            continue
+        frames = [snap.frame_table[i] for i in ids]
+        n0, f0, l0 = frames[0]
+        n1, f1, l1 = frames[1]
+        if not (n0 == "match" and f0 == "parse.go" and 200 <= l0 <= 299):
+            bad_shape += 1
+        elif not (n1 == "dispatch" and f1 == "parse.go" and 300 <= l1 <= 399):
+            bad_shape += 1
+        elif any(f != ("descend", "parse.go", 180) for f in frames[2:]):
+            bad_shape += 1
+    check(bad_shape == 0, "every snapshot chain is match:200-299 + dispatch:300-399 + "
+                          "500x descend:180", f"bad={bad_shape}")
+
+    deep_export = TESTRUN / "deep-export.pb.gz"
+    with open(deep_export, "wb") as fh:
+        pprofwrite.write_diff_gzip(snap, fh)
+    exported_raw = gzip.decompress(deep_export.read_bytes())
+    check(len(exported_raw) <= 32 * 1024 * 1024,
+          "deep export respects the 32 MiB decompression cap",
+          f"{len(exported_raw)} bytes")
+    check(len(exported_raw) < 16 * 1024 * 1024,
+          "shared frame-location encoding keeps deep export compact (<16 MiB)",
+          f"{len(exported_raw)/1048576:.2f} MiB")
+    tables, n_exp = pprofio.scan_file(deep_export)
+    check(n_exp == 10000 and tables.location_count == 201
+          and tables.function_count == 3,
+          "deep export parses as 10000 samples / 201 shared locations / 3 functions",
+          f"n={n_exp} locs={tables.location_count} fns={tables.function_count}")
+
+    # Re-import the export into a fresh empty session's target group and
+    # compare rows plus the complete ordered chain multiset.
+    s2 = engine.STORE.create()
+    pkg2 = engine.import_package(s2, deep_export.name, str(deep_export),
+                                  deep_export.stat().st_size)
+    snap2 = engine.assign_package(s2, pkg2.pid, "target", metric)
+    rows2 = {r["name"]: r for r in snap2.rows}
+    for name, (flat, cum) in {"match": (10000, 10000),
+                              "dispatch": (0, 10000),
+                              "descend": (0, 10000)}.items():
+        r = rows2.get(name)
+        check(r is not None and (r["flat_target"], r["cum_target"]) == (flat, cum),
+              f"deep roundtrip row {name}",
+              str(None if r is None else (r["flat_target"], r["cum_target"])))
+
+    expected_chains: set[tuple] = set()
+    for i in range(100):
+        for j in range(100):
+            expected_chains.add(
+                (("match", "parse.go", 200 + i),
+                 ("dispatch", "parse.go", 300 + j),
+                 *[("descend", "parse.go", 180)] * 500))
+    got_chains: dict[tuple, int] = {}
+
+    def deep_sink(chain, values, off):
+        key = tuple((fr.name, fr.file, fr.line) for fr in chain)
+        got_chains[key] = got_chains.get(key, 0) + values[0]
+
+    pprofio.scan_samples(deep_export, pprofio.read_tables(deep_export), deep_sink)
+    check(set(got_chains) == expected_chains and all(v == 1 for v in got_chains.values()),
+          "deep roundtrip preserves all 10000 full frame sequences, lines and net values",
+          f"chains={len(got_chains)}")
+
+
 def test_memory_budget(skip: bool) -> None:
     print("== 7. 32 MiB package memory budget (fresh subprocess) ==")
     if skip:
@@ -495,6 +591,7 @@ def main() -> int:
         test_bad_uploads_http(cli, sid, manifest)
         test_export_roundtrip(cli, sid, oracle)
         test_slow_download_concurrency(cli, port)
+        test_deep_stack_scenario()
         test_memory_budget(skip_mem)
     finally:
         httpd.shutdown()

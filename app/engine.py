@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from . import pprofio
-from .pprofio import Frame, PprofError, encode_varint, decode_varints
+from .pprofio import Frame, encode_varint
 
 
 class SessionError(Exception):
@@ -113,9 +113,17 @@ class Package:
         }
 
 
-@dataclass
+@dataclass(frozen=True)
 class ExportStack:
-    frames: list[tuple[str, str, int]]
+    """One nonzero net stack ready for export.
+
+    ``key`` is the session-internal canonical varint chain (frame ids into
+    ``DiffSnapshot.frame_table``).  Keeping the expanded frame list out of
+    the snapshot is what makes deep chains (thousands of repeated frames)
+    cheap: 10k stacks x 502 frames stay at a few MiB instead of hundreds.
+    """
+
+    key: bytes
     value: int
 
 
@@ -124,6 +132,7 @@ class DiffSnapshot:
     metric: Optional[dict]
     rows: list[dict]
     export_stacks: list[ExportStack]
+    frame_table: tuple[tuple[str, str, int], ...]
     stats: dict
     created_at: float
 
@@ -312,7 +321,7 @@ def recompute_locked(session: Session) -> DiffSnapshot:
     }
     if metric is None:
         return DiffSnapshot(metric=None, rows=[], export_stacks=[],
-                            stats=stats, created_at=time.time())
+                            frame_table=(), stats=stats, created_at=time.time())
 
     stack_sum: dict[str, dict[bytes, int]] = {"baseline": {}, "target": {}}
     flat_sum: dict[str, dict[int, int]] = {"baseline": {}, "target": {}}
@@ -355,18 +364,30 @@ def recompute_locked(session: Session) -> DiffSnapshot:
         })
     rows.sort(key=lambda r: (-abs(r["cum_diff"]), -abs(r["flat_diff"]), r["name"]))
 
+    # Freeze the frame identity table for this snapshot.  Frame ids are
+    # append-only in the interner, but copying the pointer tuple makes the
+    # snapshot self-contained: a slow export keeps resolving the exact
+    # frames it was built with even if another upload extends the interner
+    # while the download is in flight.
+    frame_table: tuple[tuple[str, str, int], ...] = tuple(session.interner.frames)
+
     export_stacks: list[ExportStack] = []
     for key in set(stack_sum["baseline"]) | set(stack_sum["target"]):
         net = stack_sum["target"].get(key, 0) - stack_sum["baseline"].get(key, 0)
         if net == 0:
             continue  # 剔除全零样本
-        frames = [session.interner.frames[fid]
-                  for fid in decode_varints(key)]
-        export_stacks.append(ExportStack(frames=frames, value=net))
-    export_stacks.sort(key=lambda es: (
-        -abs(es.value), tuple((n, f, ln) for n, f, ln in es.frames)))
+        # The key already is the canonical ordered chain of frame ids; keep
+        # it compact instead of expanding 502 (or more) frame tuples per
+        # stack into the retained snapshot.
+        export_stacks.append(ExportStack(key=key, value=net))
+    # Deterministic order: largest |net| first, then the canonical chain
+    # bytes.  Sorting on the compact varint key avoids materializing a
+    # per-frame tuple sort key (which peaked near 400 MiB for 10k x 502
+    # frame stacks).
+    export_stacks.sort(key=lambda es: (-abs(es.value), es.key))
     stats["export_stacks"] = len(export_stacks)
 
     return DiffSnapshot(metric={"type": metric[0], "unit": metric[1]},
                         rows=rows, export_stacks=export_stacks,
+                        frame_table=frame_table,
                         stats=stats, created_at=time.time())

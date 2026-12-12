@@ -518,6 +518,62 @@ def make_memory_fixture(out: Path, manifest: list[dict]) -> Path:
     return path
 
 
+def make_deep_stack_fixture(out: Path, manifest: list[dict]) -> Path:
+    """Deep-recursion differential stress case (the task's regression case).
+
+    10 000 samples of samples/count with value 1.  Leaf->root each chain is
+    ``match:200+i`` (i=0..99), then ``dispatch:300+j`` (j=0..99), then 500
+    layers of ``descend:180``; every frame lives in parse.go.  The 500-layer
+    suffix is one shared Location carrying 500 identical Line records and
+    the first two frames share a per-combo Location, so the decompressed
+    package stays well under 10 MiB even though every chain has 502 frames.
+
+    This layout is the one that made the old exporter emit ~33.6 MiB
+    (DECOMPRESS_TOO_LARGE on re-import) and the old snapshot sort key push
+    the server RSS up by ~400 MiB.
+    """
+    line_rows = 100
+    recursion_depth = 500
+    b = ProfileBuilder()
+    b.add_sample_type(METRIC_TYPE, METRIC_UNIT)
+    f_match = b.add_function(1, "match", "parse.go")
+    f_dispatch = b.add_function(2, "dispatch", "parse.go")
+    f_descend = b.add_function(3, "descend", "parse.go")
+
+    # Shared 500-layer recursion suffix: a single Location with 500 Lines.
+    desc_lid = 9000
+    b.add_location(desc_lid, [(f_descend, 180)] * recursion_depth)
+
+    for i in range(line_rows):
+        for j in range(line_rows):
+            combo_lid = 10000 + i * line_rows + j
+            b.add_location(combo_lid,
+                            [(f_match, 200 + i), (f_dispatch, 300 + j)])
+            b.add_sample([combo_lid, desc_lid], [1])
+
+    path = out / "deep-stack.pb.gz"
+    b.write_gz(path)
+    manifest.append({
+        "name": path.name,
+        "kind": "legal",
+        "expect_code": None,
+        "description": "深递归栈差分压测包：10000 组合栈，前两帧取遍 "
+                       "match:200-299 与 dispatch:300-399，后接 500 层 descend:180（parse.go）",
+        "deep_scenario": {
+            "combos": line_rows * line_rows,
+            "line_rows": line_rows,
+            "recursion_depth": recursion_depth,
+            "frame_len": 2 + recursion_depth,
+            "expected_rows": {
+                "match": {"flat": 10000, "cum": 10000},
+                "dispatch": {"flat": 0, "cum": 10000},
+                "descend": {"flat": 0, "cum": 10000},
+            },
+        },
+    })
+    return path
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default=str(DEFAULT_OUT))
@@ -530,6 +586,7 @@ def main(argv: list[str] | None = None) -> int:
     make_legal_fixtures(out, manifest, oracle)
     make_bad_fixtures(out, manifest)
     mem_path = make_memory_fixture(out, manifest)
+    deep_path = make_deep_stack_fixture(out, manifest)
 
     (out / "manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -540,6 +597,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"fixtures written to {out} ({len(manifest)} entries, "
           f"{total/1024/1024:.1f} MiB on disk)")
     print(f"memory fixture: {mem_path.name}")
+    print(f"deep stack fixture: {deep_path.name}")
     return 0
 
 

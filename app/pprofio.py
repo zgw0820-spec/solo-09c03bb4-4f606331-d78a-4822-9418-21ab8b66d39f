@@ -456,6 +456,20 @@ def _struct_sample(r: BoundedReader, offset: int):
         fno, wire = tag >> 3, tag & 7
         if fno == 1 and wire == 0:
             loc_ids.append(read_varint(r))
+        elif fno == 1 and wire == 2:
+            # Packed repeated location_id (long-chain canonical encoding).
+            length = read_varint(r)
+            child_start = r.pos
+            if child_start + length > r.end:
+                raise PprofError(
+                    SUBMSG_OVERFLOW,
+                    f"Sample(packed location_id) 声明长度 {length} 越过样本父边界"
+                    f"（父结束 {r.end}，子结束 {child_start + length}）",
+                    offset=child_start)
+            child = BoundedReader(r.base, child_start, length)
+            while child.pos < child.end:
+                loc_ids.append(read_varint(child))
+            r.pos = child.end
         elif fno == 2 and wire == 0:
             values.append(signed64(read_varint(r)))
         elif fno == 3 and wire == 2:
@@ -551,6 +565,18 @@ def _parse_sample_bytes(payload: bytes, payload_base: int, offset: int):
         fno, wire = tag >> 3, tag & 7
         if fno == 1 and wire == 0:
             loc_ids.append(cur.varint())
+        elif fno == 1 and wire == 2:
+            # Packed repeated uint64 location_id (the canonical pprof
+            # encoding for long chains, e.g. 500 recursive frames).
+            length = cur.varint()
+            end = cur.i + length
+            if end > len(payload):
+                raise PprofError(
+                    SUBMSG_OVERFLOW,
+                    f"packed location_id 声明长度 {length} 越过样本负载边界",
+                    offset=cur.base + cur.i)
+            while cur.i < end:
+                loc_ids.append(cur.varint())
         elif fno == 2 and wire == 0:
             values.append(signed64(cur.varint()))
         else:

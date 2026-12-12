@@ -140,5 +140,31 @@
     "description": "约 32MiB 解压样本密集包（4792417 样本），用于内存增幅 <24MiB 核验",
     "decompressed_bytes": 33552386,
     "samples": 4792417
+  },
+  {
+    "name": "deep-stack.pb.gz",
+    "kind": "legal",
+    "expect_code": null,
+    "description": "深递归栈差分压测包：10000 组合栈，前两帧取遍 match:200-299 与 dispatch:300-399，后接 500 层 descend:180（parse.go）",
+    "deep_scenario": {
+      "combos": 10000,
+      "line_rows": 100,
+      "recursion_depth": 500,
+      "frame_len": 502,
+      "expected_rows": {
+        "match": {
+          "flat": 10000,
+          "cum": 10000
+        },
+        "dispatch": {
+          "flat": 0,
+          "cum": 10000
+        },
+        "descend": {
+          "flat": 0,
+          "cum": 10000
+        }
+      }
+    }
   }
 ]

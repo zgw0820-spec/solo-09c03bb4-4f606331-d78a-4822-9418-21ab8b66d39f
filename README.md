@@ -35,16 +35,30 @@ python3 -m app.server --host 127.0.0.1 --port 8080
 ### 自检
 
 ```bash
-python3 scripts/selftest.py                 # 137 项端到端检查（含 32MiB 内存子进程探针，约 85s）
+python3 scripts/selftest.py                 # 151 项端到端检查（含 32MiB 内存探针与深递归导出，约 90s）
 python3 scripts/selftest.py --skip-memory   # 跳过内存探针
 python3 -I scripts/mem_probe.py fixtures/legal-32m.pb.gz
+python3 -I scripts/deep_probe.py            # 深递归包全流程（导入→分组→导出）RSS/上限探针
 ```
 
-最近一次完整运行：**137/137 通过**。其中 4,792,417 样本 / 解压约 32 MiB 的包：
+最近一次完整运行：**151/151 通过**。其中 4,792,417 样本 / 解压约 32 MiB 的包：
 
-- 独立探针 RSS 增量 **≈ 0.33 MiB**（预算 24 MiB），峰值 RSS ≈ 13 MiB；
+- 独立探针 RSS 增量 **≈ 0.32 MiB**（预算 24 MiB），峰值 RSS ≈ 13 MiB；
 - 经真实 HTTP 服务上传导入，服务进程 RSS `21,852 kB → 22,260 kB`
   （增量 **≈ 0.4 MiB**，VmHWM 相同）。
+
+深递归回归包 `fixtures/deep-stack.pb.gz`（解压 ≈ 0.3 MiB、gzip ≈ 52 KiB；
+10 000 条 samples/count 样本，每条计数 1，链长 502）：
+
+- 旧实现把 502 帧整条复制进每个栈自己的 Location，导出解压后 **33.64 MiB**，
+  超过 32 MiB 上限，新会话重导入报 `DECOMPRESS_TOO_LARGE`；
+- 旧快照为每个栈展开 502 个帧元组并按展开元组排序，加入目标组时进程 RSS
+  从约 15 MiB 冲到 **≈ 400 MiB**（峰值 ≈ 410 MiB）；
+- 修复后导出为「每帧一个共享 Location + Sample 以重复 location_id 保留
+  500 层 descend:180」的标准剖面，解压 **≈ 9.63 MiB**（< 32 MiB），
+  10 000 条完整帧序列/行号/净值与 match/dispatch/descend 的 flat/cum
+  全部逐链一致；全新服务「上传→下载完成」的 VmHWM 相对上传前 RSS 增量
+  **≈ 13 MiB**（预算 24 MiB）。
 
 ---
 
@@ -53,6 +67,8 @@ python3 -I scripts/mem_probe.py fixtures/legal-32m.pb.gz
 1. **导入**：拖拽/选择一个或多个 `.pb.gz`（也可点击「⚡ 一键载入演示差分场景」
    自动上传 `demo-baseline` / `demo-target` 并分组）。
    - 内置合法样例：`legal-recursive-inline.pb.gz`（4 层递归 + 3 级内联）、
+     `deep-stack.pb.gz`（深递归回归：10 000 个 match:200–299 × dispatch:300–399
+     组合栈，每栈再接 500 层 descend:180，链长 502，全部位于 parse.go）、
      `demo-baseline.pb.gz`、`demo-target.pb.gz`（两侧局部 ID 不同、栈归一后相同）、
      `legal-32m.pb.gz`（约 32 MiB 解压、479 万样本）。
    - 「🧪 畸形样例校验自检」会逐个上传 19 个坏包，核对错误码/偏移/压缩错因。
@@ -142,11 +158,17 @@ python3 -I scripts/mem_probe.py fixtures/legal-32m.pb.gz
 `diff-target-minus-baseline.pb.gz`，内容是**全新最小 Profile**：
 
 - 仅 1 个 `sample_type`（会话锁定的 type/unit）；
-- 每个 `目标栈和 − 基线栈和 ≠ 0` 的归一栈写 1 个 Sample（单 Location、
-  按序 Line 帧），全零净栈丢弃；
+- 每个 `目标栈和 − 基线栈和 ≠ 0` 的归一栈写 1 个 Sample，全零净栈丢弃；
+- **帧共享编码**：每个不同的帧身份 `(函数名, 文件名, 行号)` 只写 1 个
+  Location（内含 1 个有序 Line），Sample 的 `location_id` 按叶→根顺序
+  引用这些共享 Location；递归/重复帧（如 500 层 `descend:180`）表现为
+  同一 Location id 在链中重复 500 次，因此完整帧序列、行号与层数逐帧
+  保留，而不会把整条深链在每个栈里重复序列化（旧的「每栈一个含全部
+  Line 的 Location」在 10k×502 场景会产出 33.6 MiB 解压数据，越过上限）；
 - Function 按 `(name, file)` 去重，串表首项 `""` 且只含被引用字符串，
   无任何无引用项；不写 mapping/label 等多余字段；
-- 序列化按小消息增量写出（`app/pprofwrite.py`），导出内存恒定。
+- 序列化按小消息增量写出（`app/pprofwrite.py` 直接向 gzip 流累积
+  bytearray），导出内存恒定。
 
 一致性验证（自检第 5 节）：导出文件经 HTTP 重新上传到全新会话、加入目标组、
 锁定同一指标后，得到的每个函数 flat/cum 差值与原会话完全一致。
@@ -195,15 +217,17 @@ curl -OJ "localhost:8080/api/sessions/$SID/export"
 
 ```
 app/
-  pprofio.py      # 缓冲流式 gzip + protobuf wire 严格解析、两遍扫描、全部错误码
-  engine.py       # 会话/指标锁、全局帧 intern、跨包折叠、flat/cum 聚合、不可变快照
-  pprofwrite.py   # 最小差分 Profile 的流式 gzip 导出
+  pprofio.py      # 缓冲流式 gzip + protobuf wire 严格解析、两遍扫描、全部错误码（含 packed location_id）
+  engine.py       # 会话/指标锁、全局帧 intern、跨包折叠、flat/cum 聚合、紧凑不可变快照
+  pprofwrite.py   # 最小差分 Profile 的流式 gzip 导出（共享帧 Location，深链不膨胀）
   server.py       # stdlib ThreadingHTTPServer：JSON API、上传落盘、chunked 导出、静态页
   web/            # index.html + styles.css + app.js（原生前端）
 scripts/
-  make_fixtures.py  # 生成全部合法/畸形夹具与 demo 预言、manifest.json
+  make_fixtures.py  # 生成全部合法/畸形夹具与 demo 预言、manifest.json（含 deep-stack）
   mem_probe.py      # 新进程导入 32MiB 包的 RSS 增量探针
-  selftest.py       # 137 项端到端自检
+  deep_probe.py     # 深递归包「导入→分组→导出」全流程 RSS 与 32MiB 上限探针
+  selftest.py       # 151 项端到端自检（含深递归导出逐链一致性）
+  ui_smoke.mjs      # jsdom 驱动的页面冒烟
 fixtures/           # 生成的样例（Docker 构建时重新生成）
 Dockerfile / docker-compose.yml / .dockerignore
 ```
@@ -212,7 +236,15 @@ Dockerfile / docker-compose.yml / .dockerignore
 
 - **内存**：上传先 spool 到临时文件，解析不落全量解压字节；解析器两遍扫描且
   第二遍边解析边聚合，会话只保留每包每维度的折叠字典与全局帧表，内存随
-  「唯一栈/函数数」而非样本数增长。
+  「唯一栈/函数数」而非样本数增长。差分快照只保存紧凑的 varint 链键与冻结的
+  帧表元组，**不为每个导出栈展开 502 个帧元组、也不按展开帧构造排序键**
+  （旧实现在 10k×502 场景因此峰值多占约 400 MiB）；导出器逐条流式写共享
+  帧表，内存恒定。
+- **深递归导出**：导出剖面用「每帧一个 Location + Sample 重复 location_id」
+  表示任意长有序链，递归自环与重复内联帧在重导入后逐帧还原；导出解压体积
+  与链中「帧引用数」线性相关且远低于旧的逐栈全 Line 复制布局，32 MiB 解压
+  上限对原场景保留充足余量。解析器同时接受非 packed 与标准 packed 的
+  `Sample.location_id`。
 - **健壮性**：`ThreadingHTTPServer` + 每请求线程；所有输入异常被分类为结构化
   4xx/5xx，坏输入不会杀死进程；上传成功后才挂入会话。
 - **可移植**：无第三方依赖，`python:3.11-slim` 即可构建；前端无 CDN/构建步骤，
